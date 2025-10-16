@@ -89,6 +89,78 @@ class PushTImageDataset(BaseImageDataset):
         torch_data = dict_apply(data, torch.from_numpy)
         return torch_data
 
+def to_device(a: torch.Tensor, device: str):
+    
+    return a.to(device, non_blocking=True)
+
+class PushTImageGPUDataset(BaseImageDataset):
+    def __init__(self,
+            zarr_path, 
+            horizon=1,
+            pad_before=0,
+            pad_after=0,
+            seed=42,
+            val_ratio=0.0,
+            max_train_episodes=None,
+            device='cuda:0'
+            ):
+        
+        # 首先创建原始数据集但不预加载
+        self.original_dataset = PushTImageDataset(
+            zarr_path, horizon, pad_before, pad_after, seed, val_ratio, max_train_episodes
+        )
+        
+        self.device = device
+        self.horizon = horizon
+        self.pad_before = pad_before
+        self.pad_after = pad_after
+        
+        print("Preloading PushT dataset to GPU...")
+        self.preloaded_data = []
+        
+        # 分批预加载避免内存峰值
+        batch_size = 1000  # 调整这个值
+        total_samples = len(self.original_dataset.sampler)
+        
+        for start_idx in range(0, total_samples, batch_size):
+            end_idx = min(start_idx + batch_size, total_samples)
+            batch_data = []
+            
+            for idx in range(start_idx, end_idx):
+                # 获取原始数据
+                sample = self.original_dataset.sampler.sample_sequence(idx)
+                data = self.original_dataset._sample_to_data(sample)
+                # 转换为torch tensor并移到GPU
+                torch_data = dict_apply(data, torch.from_numpy)
+                torch_data = dict_apply(torch_data, lambda x: to_device(x, device=self.device))
+                
+                batch_data.append(torch_data)
+            
+            self.preloaded_data.extend(batch_data)
+            
+            if start_idx % 1000 == 0:
+                print(f"Preloaded {start_idx}/{total_samples} samples")
+        
+        print(f"Successfully preloaded {len(self.preloaded_data)} sequences to GPU")
+        
+        # # 释放原始数据集的replay buffer以节省内存
+        # self.original_dataset.replay_buffer = None
+        # self.original_dataset.sampler = None
+
+    def __len__(self) -> int:
+        return len(self.preloaded_data)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        # 直接返回预加载的GPU数据
+        return self.preloaded_data[idx]
+
+    def get_validation_dataset(self):
+        # 验证集通常不需要预加载到GPU
+        return self.original_dataset.get_validation_dataset()
+
+    def get_normalizer(self, mode='limits', **kwargs):
+        return self.original_dataset.get_normalizer(mode, **kwargs)
+
 
 def test():
     import os

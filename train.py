@@ -5,6 +5,7 @@ python train.py --config-name=train_diffusion_lowdim_workspace
 """
 
 import sys
+import traceback
 # use line-buffering for both stdout and stderr
 sys.stdout = open(sys.stdout.fileno(), mode='w', buffering=1)
 sys.stderr = open(sys.stderr.fileno(), mode='w', buffering=1)
@@ -32,4 +33,8 @@ def main(cfg: OmegaConf):
     workspace.run()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        print(f"Error: {e}")
+        traceback.print_exc()
