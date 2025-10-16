@@ -168,7 +168,7 @@ training:
   lr_warmup_steps: 500
   max_train_steps: null
   max_val_steps: null
-  num_epochs: 3050
+  num_epochs: 2550
   resume: true
   rollout_every: 100
   sample_every: 10
