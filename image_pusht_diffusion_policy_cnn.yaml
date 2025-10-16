@@ -8,10 +8,10 @@ checkpoint:
     mode: max
     monitor_key: test_mean_score
 dataloader:
-  batch_size: 64
-  num_workers: 8
+  batch_size: 256
+  num_workers: 0
   persistent_workers: false
-  pin_memory: true
+  pin_memory: false
   shuffle: true
 dataset_obs_steps: 2
 ema:
@@ -41,7 +41,7 @@ multi_run:
 n_action_steps: 8
 n_latency_steps: 0
 n_obs_steps: 2
-name: train_2d_diffusion_unet_hybrid
+name: train_diffusion_unet_hybrid
 obs_as_global_cond: true
 optimizer:
   _target_: torch.optim.AdamW
@@ -81,7 +81,7 @@ policy:
   num_inference_steps: 100
   obs_as_global_cond: true
   obs_encoder_group_norm: true
-  use_condition_predict: true  # if use 2D diffusion training
+  use_condition_predict: false  # if use 2D diffusion training
   shape_meta:
     action:
       shape:
@@ -114,7 +114,7 @@ shape_meta:
       type: rgb
 task:
   dataset:
-    _target_: diffusion_policy.dataset.pusht_image_dataset.PushTImageDataset
+    _target_: diffusion_policy.dataset.pusht_image_dataset.PushTImageGPUDataset
     horizon: 16
     max_train_episodes: 90
     pad_after: 7
@@ -122,6 +122,7 @@ task:
     seed: 42
     val_ratio: 0.02
     zarr_path: data/pusht/pusht_cchi_v7_replay.zarr
+    device: ${training.device}
   env_runner:
     _target_: diffusion_policy.env_runner.pusht_image_runner.PushTImageRunner
     fps: 10
@@ -177,7 +178,7 @@ training:
   val_every: 10
 val_dataloader:
   batch_size: 64
-  num_workers: 8
+  num_workers: 0
   persistent_workers: false
   pin_memory: true
   shuffle: false
