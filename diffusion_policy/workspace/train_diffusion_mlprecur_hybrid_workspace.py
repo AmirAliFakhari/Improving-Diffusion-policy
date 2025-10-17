@@ -239,7 +239,7 @@ class TrainDiffusionMlpRecurHybridWorkspace(BaseWorkspace):
                 for key, val in step_log.items():
                     if isinstance(val, int) or isinstance(val, float) or \
                         isinstance(val, np.ndarray) or isinstance(val, torch.Tensor):
-                        tensorboard_writer.add_scalar(key, val, self.global_step)
+                        tensorboard_writer.add_scalar(key, val, cons_global_step)
                 cons_global_step += 1
                 cons_epoch += 1
 
