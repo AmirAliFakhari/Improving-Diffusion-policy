@@ -41,7 +41,7 @@ multi_run:
 n_action_steps: 8
 n_latency_steps: 0
 n_obs_steps: 2
-name: train_rnn_diffusion_unet_hybrid
+name: train_mlprecur_diffusion_unet_hybrid
 obs_as_global_cond: true
 optimizer:
   _target_: torch.optim.AdamW
@@ -112,7 +112,7 @@ shape_meta:
       type: rgb
 task:
   dataset:
-    _target_: diffusion_policy.dataset.pusht_image_dataset.PushTImageDataset
+    _target_: diffusion_policy.dataset.pusht_image_dataset.PushTImageGPUDataset
     horizon: 16
     max_train_episodes: 90
     pad_after: 7
@@ -120,7 +120,7 @@ task:
     seed: 42
     val_ratio: 0.02
     zarr_path: data/pusht/pusht_cchi_v7_replay.zarr
-    # device: ${training.device}
+    device: ${training.device}
   env_runner:
     _target_: diffusion_policy.env_runner.pusht_image_runner.PushTImageRunner
     fps: 10
@@ -166,7 +166,7 @@ training:
   lr_warmup_steps: 500
   max_train_steps: null
   max_val_steps: null
-  num_epochs: 3050
+  num_epochs: 2550
   resume: true
   rollout_every: 100
   sample_every: 10
