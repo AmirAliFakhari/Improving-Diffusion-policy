@@ -1,3 +1,15 @@
+
+image_pusht_mlp_recur.yaml:  use mlp as network, autogressive output one diffusion timestep.
+image_pusht_mlp_recur_conloss: add sim-siam loss in the training process
+image_pusht_rnn.yaml: only replace the UNet with RNN
+image_pusht_diffusion_policy_cnn.yaml: original diffusion policy
+```
+python train.py --config-dir=. --config-name=xxx hydra.run.dir=xxx
+```
+
+
+
+
 # Diffusion Policy
 
 [[Project page]](https://diffusion-policy.cs.columbia.edu/)
