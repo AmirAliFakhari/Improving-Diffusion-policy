@@ -13,7 +13,6 @@ from diffusion_policy.gym_util.async_vector_env import AsyncVectorEnv
 from diffusion_policy.gym_util.sync_vector_env import SyncVectorEnv
 from diffusion_policy.gym_util.multistep_wrapper import MultiStepWrapper
 from diffusion_policy.gym_util.video_recording_wrapper import VideoRecordingWrapper, VideoRecorder
-from diffusion_policy.model.common.rotation_transformer import RotationTransformer
 
 from diffusion_policy.policy.base_image_policy import BaseImagePolicy
 from diffusion_policy.common.pytorch_util import dict_apply
@@ -22,6 +21,9 @@ from diffusion_policy.env.robomimic.robomimic_image_wrapper import RobomimicImag
 import robomimic.utils.file_utils as FileUtils
 import robomimic.utils.env_utils as EnvUtils
 import robomimic.utils.obs_utils as ObsUtils
+
+# Lazy import for RotationTransformer (only needed when abs_action=True)
+RotationTransformer = None
 
 
 def create_env(env_meta, shape_meta, enable_render=True):
@@ -84,6 +86,9 @@ class RobomimicImageRunner(BaseImageRunner):
         rotation_transformer = None
         if abs_action:
             env_meta['env_kwargs']['controller_configs']['control_delta'] = False
+            global RotationTransformer
+            if RotationTransformer is None:
+                from diffusion_policy.model.common.rotation_transformer import RotationTransformer
             rotation_transformer = RotationTransformer('axis_angle', 'rotation_6d')
 
         def env_fn():

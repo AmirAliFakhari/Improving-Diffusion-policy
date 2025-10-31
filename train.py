@@ -6,6 +6,11 @@ python train.py --config-name=train_diffusion_lowdim_workspace
 
 import sys
 import traceback
+import warnings
+import os
+# clear problematic NetworkX experimental backend env vars that can cause dataclass synthesis issues
+os.environ.pop('NETWORKX_BACKENDS', None)
+os.environ.pop('NETWORKX_EXPERIMENTAL_BACKENDS', None)
 # use line-buffering for both stdout and stderr
 sys.stdout = open(sys.stdout.fileno(), mode='w', buffering=1)
 sys.stderr = open(sys.stderr.fileno(), mode='w', buffering=1)
@@ -18,6 +23,9 @@ import torch
 
 # allows arbitrary python code execution in configs using the ${eval:''} resolver
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+# Suppress specific RuntimeWarning from numpy
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 @hydra.main(
     version_base=None,

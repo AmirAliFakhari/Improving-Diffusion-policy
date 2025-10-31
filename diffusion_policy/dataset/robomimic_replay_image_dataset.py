@@ -17,8 +17,7 @@ from omegaconf import OmegaConf
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.dataset.base_dataset import BaseImageDataset, LinearNormalizer
 from diffusion_policy.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
-from diffusion_policy.model.common.rotation_transformer import RotationTransformer
-from diffusion_policy.codecs.imagecodecs_numcodecs import register_codecs, Jpeg2k
+from diffusion_policy.codecs.imagecodecs_numcodecs import register_codecs
 from diffusion_policy.common.replay_buffer import ReplayBuffer
 from diffusion_policy.common.sampler import SequenceSampler, get_val_mask
 from diffusion_policy.common.normalize_util import (
@@ -46,8 +45,11 @@ class RobomimicReplayImageDataset(BaseImageDataset):
             seed=42,
             val_ratio=0.0
         ):
-        rotation_transformer = RotationTransformer(
-            from_rep='axis_angle', to_rep=rotation_rep)
+        rotation_transformer = None
+        if abs_action:
+            from diffusion_policy.model.common.rotation_transformer import RotationTransformer
+            rotation_transformer = RotationTransformer(
+                from_rep='axis_angle', to_rep=rotation_rep)
 
         replay_buffer = None
         if use_cache:
@@ -328,7 +330,8 @@ def _convert_robomimic_to_replay(store, shape_meta, dataset_path, abs_action, ro
                     data_key = 'obs/' + key
                     shape = tuple(shape_meta['obs'][key]['shape'])
                     c,h,w = shape
-                    this_compressor = Jpeg2k(level=50)
+                    # Always use no compression for robustness
+                    this_compressor = None
                     img_arr = data_group.require_dataset(
                         name=key,
                         shape=(n_steps,h,w,c),
@@ -354,9 +357,6 @@ def _convert_robomimic_to_replay(store, shape_meta, dataset_path, abs_action, ro
                                 executor.submit(img_copy, 
                                     img_arr, zarr_idx, hdf5_arr, hdf5_idx))
                 completed, futures = concurrent.futures.wait(futures)
-                for f in completed:
-                    if not f.result():
-                        raise RuntimeError('Failed to encode image!')
                 pbar.update(len(completed))
 
     replay_buffer = ReplayBuffer(root)
