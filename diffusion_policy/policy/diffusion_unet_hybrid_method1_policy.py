@@ -171,6 +171,181 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())
 
+    def conditional_sample(self, 
+            condition_data, condition_mask,
+            local_cond=None, global_cond=None,
+            generator=None,
+            # keyword arguments to scheduler.step
+            **kwargs
+            ):
+        """
+        Staged conditional sampling: matches training procedure
+        
+        At each diffusion timestep, use guide.model() for one-step prediction
+        to condition earlier indices, then predict with current model.
+        """
+        model = self.model
+        scheduler = self.noise_scheduler
+
+        trajectory = torch.randn(
+            size=condition_data.shape, 
+            dtype=condition_data.dtype,
+            device=condition_data.device,
+            generator=generator)
+    
+        # set step values
+        scheduler.set_timesteps(self.num_inference_steps)
+
+        # Create mask for staged conditioning: indices < stage_index are conditioned
+        device = trajectory.device
+        batch_size = trajectory.shape[0]
+        horizon = trajectory.shape[1]
+        idx = torch.full((batch_size,), self.stage_index, device=device).long()
+        arange_h = torch.arange(0, horizon, device=device).unsqueeze(0).expand(batch_size, horizon)
+        cond2d_mask = (arange_h < idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, trajectory.shape[-1])
+
+        for t in scheduler.timesteps:
+            # 1. apply observation conditioning
+            trajectory[condition_mask] = condition_data[condition_mask]
+
+            # 2. For staged training: use guide policy for earlier timesteps
+            # This matches the training procedure in compute_loss()
+            if self.guide_policy is not None:
+                with torch.no_grad():
+                    # Get guide's one-step prediction at this diffusion timestep
+                    guide_pred = self.guide_policy.model(
+                        trajectory, t,
+                        local_cond=local_cond,
+                        global_cond=global_cond
+                    )
+                    # Convert to prev sample
+                    guide_prev = scheduler.step(
+                        guide_pred, t, trajectory
+                    ).prev_sample
+                    # Condition earlier timesteps with guide policy
+                    trajectory = torch.where(cond2d_mask, guide_prev, trajectory)
+
+            # 3. predict model output
+            model_output = model(trajectory, t, 
+                local_cond=local_cond, global_cond=global_cond)
+            
+            # Due to downsampling/upsampling architecture, the model may output a different length
+            # For horizon=3, the model outputs length 4. We'll truncate/pad to match.
+            if trajectory.shape != model_output.shape:
+                if model_output.shape[1] > trajectory.shape[1]:
+                    # Model outputs longer - truncate to match trajectory
+                    model_output = model_output[:, :trajectory.shape[1], :]
+                elif model_output.shape[1] < trajectory.shape[1]:
+                    # Model outputs shorter - pad to match trajectory
+                    pad_size = trajectory.shape[1] - model_output.shape[1]
+                    model_output = torch.cat([
+                        model_output,
+                        torch.zeros(model_output.shape[0], pad_size, model_output.shape[2],
+                                   device=model_output.device, dtype=model_output.dtype)
+                    ], dim=1)
+
+            # 4. compute previous image: x_t -> x_t-1
+            trajectory = scheduler.step(
+                model_output, t, trajectory, 
+                generator=generator,
+                **kwargs
+                ).prev_sample
+        
+        # finally make sure conditioning is enforced
+        trajectory[condition_mask] = condition_data[condition_mask]        
+
+        return trajectory
+
+    def predict_action(self, obs_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """
+        obs_dict: must include "obs" key (or can be the obs dict directly)
+        result: must include "action" key
+        """
+        assert 'past_action' not in obs_dict # not implemented yet
+        
+        # Handle both formats: obs_dict['obs'] or obs_dict directly
+        if 'obs' in obs_dict:
+            obs_input = obs_dict['obs']
+        else:
+            obs_input = obs_dict
+        
+        # Filter out keys that aren't in the normalizer (e.g., 'object' key from environment)
+        # But keep all keys for the encoder
+        normalizer_keys = set(self.normalizer.params_dict.keys())
+        obs_input_for_encoder = obs_input  # Use all keys for encoder
+        obs_input_for_normalizer = {k: v for k, v in obs_input.items() if k in normalizer_keys}
+        
+        # normalize input (only keys that are in normalizer)
+        nobs = self.normalizer.normalize(obs_input_for_normalizer)
+        value = next(iter(nobs.values()))
+        B, To = value.shape[:2]
+        # Due to downsampling/upsampling architecture, odd-length sequences become even-length
+        # If horizon=3, the model will output length 4, so we need to use horizon=4
+        # This is a quirk of the Conv1d downsampling/upsampling layers
+        T = self.horizon
+        if T == 3:
+            # Model architecture outputs length 4 for input length 3
+            T = 4
+        Da = self.action_dim
+        Do = self.obs_feature_dim
+        To = self.n_obs_steps
+
+        # build input
+        device = self.device
+        dtype = self.dtype
+
+        # handle different ways of passing observation
+        local_cond = None
+        global_cond = None
+        if self.obs_as_global_cond:
+            # condition through global feature
+            # Use original obs_input for encoder (has all keys including images)
+            this_nobs = dict_apply(obs_input_for_encoder, lambda x: x[:,:To,...].reshape(-1,*x.shape[2:]))
+            nobs_features = self.obs_encoder(this_nobs)
+            # reshape back to B, Do
+            global_cond = nobs_features.reshape(B, -1)
+            # empty data for action
+            cond_data = torch.zeros(size=(B, T, Da), device=device, dtype=dtype)
+            cond_mask = torch.zeros_like(cond_data, dtype=torch.bool)
+        else:
+            # condition through impainting
+            # Use original obs_input for encoder (has all keys including images)
+            this_nobs = dict_apply(obs_input_for_encoder, lambda x: x[:,:To,...].reshape(-1,*x.shape[2:]))
+            nobs_features = self.obs_encoder(this_nobs)
+            # reshape back to B, To, Do
+            nobs_features = nobs_features.reshape(B, To, -1)
+            cond_data = torch.zeros(size=(B, T, Da+Do), device=device, dtype=dtype)
+            cond_mask = torch.zeros_like(cond_data, dtype=torch.bool)
+            cond_data[:,:To,Da:] = nobs_features
+            cond_mask[:,:To,Da:] = True
+
+        # run sampling
+        nsample = self.conditional_sample(
+            cond_data, 
+            cond_mask,
+            local_cond=local_cond,
+            global_cond=global_cond,
+            **self.kwargs)
+        
+        # unnormalize prediction
+        naction_pred = nsample[...,:Da]
+        action_pred = self.normalizer['action'].unnormalize(naction_pred)
+
+        # Truncate to original horizon if needed (e.g., if model output length 4 but horizon=3)
+        if action_pred.shape[1] > self.horizon:
+            action_pred = action_pred[:, :self.horizon, :]
+
+        # get action
+        start = To - 1
+        end = start + self.n_action_steps
+        action = action_pred[:,start:end]
+        
+        result = {
+            'action': action,
+            'action_pred': action_pred
+        }
+        return result
+
     # ========= training ============
     def compute_loss(self, batch):
         # normalize input

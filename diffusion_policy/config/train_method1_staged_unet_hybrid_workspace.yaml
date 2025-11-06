@@ -82,6 +82,9 @@ training:
   tqdm_interval_sec: 1.0
   amp: False
   grad_clip_norm: null
+  # Learning rate warmup (in batch steps, will be converted to epochs)
+  # Baseline uses 500 steps (batches) for fair comparison
+  lr_warmup_steps: 500
   # limit number of train steps per epoch for quick tests; null = use full epoch
   max_train_steps: null
   # limit validation steps per epoch; null = full validation set

@@ -186,7 +186,7 @@ class AsyncVectorEnv(VectorEnv):
         _, successes = zip(*[pipe.recv() for pipe in self.parent_pipes])
         self._raise_if_errors(successes)
 
-    def reset_async(self):
+    def reset_async(self, seed=None, return_info=False, options=None):
         self._assert_is_running()
         if self._state != AsyncState.DEFAULT:
             raise AlreadyPendingCallError(
@@ -199,13 +199,16 @@ class AsyncVectorEnv(VectorEnv):
             pipe.send(("reset", None))
         self._state = AsyncState.WAITING_RESET
 
-    def reset_wait(self, timeout=None):
+    def reset_wait(self, timeout=None, seed=None, return_info=False, options=None):
         """
         Parameters
         ----------
         timeout : int or float, optional
             Number of seconds before the call to `reset_wait` times out. If
             `None`, the call to `reset_wait` never times out.
+        seed : int, optional (for gym API compatibility)
+        return_info : bool (for gym API compatibility)
+        options : dict, optional (for gym API compatibility)
         Returns
         -------
         observations : sample from `observation_space`
@@ -230,8 +233,12 @@ class AsyncVectorEnv(VectorEnv):
         self._state = AsyncState.DEFAULT
 
         if not self.shared_memory:
+            # Convert zip object to list for concatenate function
+            # results is a zip object containing observations from each env
+            results_list = list(results)
+            # concatenate signature is (space, items, out)
             self.observations = concatenate(
-                results, self.observations, self.single_observation_space
+                self.single_observation_space, results_list, self.observations
             )
 
         return deepcopy(self.observations) if self.copy else self.observations
@@ -293,8 +300,11 @@ class AsyncVectorEnv(VectorEnv):
         observations_list, rewards, dones, infos = zip(*results)
 
         if not self.shared_memory:
+            # Convert zip object to list for concatenate function
+            observations_list = list(observations_list)
+            # concatenate signature is (space, items, out)
             self.observations = concatenate(
-                observations_list, self.observations, self.single_observation_space
+                self.single_observation_space, observations_list, self.observations
             )
 
         return (

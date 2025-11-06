@@ -3,10 +3,11 @@ import copy
 import json
 import tqdm
 import torch
+import numpy as np
 from torch.utils.data import DataLoader
 import hydra
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
 
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
 from diffusion_policy.common.json_logger import JsonLogger
@@ -94,7 +95,29 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
 
             optimizer = hydra.utils.instantiate(cfg.optimizer, policy.parameters())
             # step LR per-epoch (not per-batch)
-            lr_scheduler = CosineAnnealingLR(optimizer, T_max=cfg.training.num_epochs)
+            # Add warmup support for fair comparison with baseline
+            # Convert warmup steps (batches) to epochs for per-epoch stepping
+            lr_warmup_steps = cfg.training.get('lr_warmup_steps', 0)
+            batches_per_epoch = len(train_dataloader)
+            lr_warmup_epochs = max(1, int(lr_warmup_steps / batches_per_epoch)) if lr_warmup_steps > 0 else 0
+            num_epochs_total = cfg.training.num_epochs
+            if lr_warmup_epochs > 0:
+                # Create warmup + cosine scheduler
+                # Warmup: linear from 0 to base_lr over lr_warmup_epochs
+                # Then: cosine annealing from base_lr to 0 over remaining epochs
+                def lr_lambda(epoch):
+                    if epoch < lr_warmup_epochs:
+                        # Linear warmup
+                        return (epoch + 1) / lr_warmup_epochs
+                    else:
+                        # Cosine annealing after warmup
+                        # Map epoch to [0, num_epochs_total - lr_warmup_epochs]
+                        cosine_epoch = epoch - lr_warmup_epochs
+                        cosine_max = num_epochs_total - lr_warmup_epochs
+                        return 0.5 * (1 + np.cos(np.pi * cosine_epoch / cosine_max))
+                lr_scheduler = LambdaLR(optimizer, lr_lambda=lr_lambda)
+            else:
+                lr_scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs_total)
 
             # training loop
             log_path = os.path.join(self.output_dir, f'logs_stage_{stage_idx}.json.txt')

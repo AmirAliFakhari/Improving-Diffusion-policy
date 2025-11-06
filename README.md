@@ -1,3 +1,6 @@
+⚠️ **PYTORCH3D INSTALLATION NOTE**: If you encounter issues installing pytorch3d via conda, see [PYTORCH3D_INSTALLATION.md](PYTORCH3D_INSTALLATION.md) for the fix. TL;DR: Build from source with `--no-build-isolation` flag.
+
+---
 
 image_pusht_mlp_recur.yaml:  use mlp as network, autogressive output one diffusion timestep.
 image_pusht_mlp_recur_conloss: add sim-siam loss in the training process

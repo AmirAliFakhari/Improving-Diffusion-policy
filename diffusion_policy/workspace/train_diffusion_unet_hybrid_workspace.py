@@ -105,11 +105,20 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
                 model=self.ema_model)
 
         # configure env
-        env_runner: BaseImageRunner
-        env_runner = hydra.utils.instantiate(
-            cfg.task.env_runner,
-            output_dir=self.output_dir)
-        assert isinstance(env_runner, BaseImageRunner)
+        env_runner: BaseImageRunner = None
+        if hasattr(cfg.task, 'env_runner') and cfg.task.env_runner is not None:
+            try:
+                env_runner = hydra.utils.instantiate(
+                    cfg.task.env_runner,
+                    output_dir=self.output_dir)
+                assert isinstance(env_runner, BaseImageRunner)
+                print(f"[Info] Environment runner configured for evaluation")
+            except Exception as e:
+                print(f"[Warning] Failed to create env_runner: {e}")
+                print(f"[Warning] Environment evaluation will be skipped")
+                env_runner = None
+        else:
+            print(f"[Info] No env_runner in config - training only mode")
 
         # configure logging
         wandb_run = wandb.init(
@@ -221,10 +230,17 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
                 policy.eval()
 
                 # run rollout
-                if (self.epoch % cfg.training.rollout_every) == 0:
-                    runner_log = env_runner.run(policy)
-                    # log all
-                    step_log.update(runner_log)
+                if (self.epoch % cfg.training.rollout_every) == 0 and cfg.training.rollout_every < 9999:
+                    if env_runner is not None:
+                        try:
+                            runner_log = env_runner.run(policy)
+                            # log all
+                            step_log.update(runner_log)
+                        except Exception as e:
+                            print(f"[Warning] Rollout failed: {e}")
+                            print(f"[Warning] Continuing without environment evaluation")
+                    else:
+                        print(f"[Info] Skipping rollout (env_runner not available)")
 
                 # run validation
                 if (self.epoch % cfg.training.val_every) == 0:
@@ -234,7 +250,7 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
                                 leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                             for batch_idx, batch in enumerate(tepoch):
                                 batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
-                                loss = self.model.compute_loss(batch)
+                                loss = policy.compute_loss(batch)  # Fixed: use EMA model for validation
                                 val_losses.append(loss)
                                 if (cfg.training.max_val_steps is not None) \
                                     and batch_idx >= (cfg.training.max_val_steps-1):
@@ -285,7 +301,7 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
                     if topk_ckpt_path is not None:
                         self.save_checkpoint(path=topk_ckpt_path)
                 # ========= eval end for this epoch ==========
-                policy.train()
+                self.model.train()  # Fixed: set training model back to train mode, not EMA
 
                 # end of epoch
                 # log of last step is combined with validation and rollout

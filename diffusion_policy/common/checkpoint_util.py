@@ -24,8 +24,14 @@ class TopKCheckpointManager:
             return None
 
         value = data[self.monitor_key]
-        ckpt_path = os.path.join(
-            self.save_dir, self.format_str.format(**data))
+        # Safe formatting: only use keys that exist in data
+        try:
+            formatted_name = self.format_str.format(**data)
+        except KeyError:
+            # Fallback: use simple format with epoch and monitor key
+            epoch = data.get('epoch', 0)
+            formatted_name = f'epoch={epoch:04d}-{self.monitor_key}={value:.3f}.ckpt'
+        ckpt_path = os.path.join(self.save_dir, formatted_name)
         
         if len(self.path_value_map) < self.k:
             # under-capacity
