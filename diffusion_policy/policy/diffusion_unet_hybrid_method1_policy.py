@@ -387,8 +387,10 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
                                   (batch_size,), device=device).long()
         noisy_trajectory = self.noise_scheduler.add_noise(trajectory, noise, timesteps)
 
-        # only compute loss at the target stage index
-        loss_mask_k = (arange_h == idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, trajectory.shape[-1])
+        # compute loss at all indices up to and including the target stage index
+        # Stage K trains on indices 0 to K (not just K), so it can provide good predictions
+        # for all earlier indices when used as a guide for later stages
+        loss_mask_k = (arange_h <= idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, trajectory.shape[-1])
         loss_mask = loss_mask_k & (~condition_mask)
 
         # apply observation conditioning

@@ -10,15 +10,23 @@ def main():
     device = 'cuda:0'
     stage = 8
     
+    print("="*70)
+    print("QUICK DIAGNOSTIC: Stage 8 Action Generation")
+    print("="*70)
+    
+    print("\n[1/4] Loading config...")
     output_dir = Path("data/outputs/2025.11.06/19.20.30_train_method1_staged_unet_hybrid_square_image")
     config_path = output_dir / ".hydra" / "config.yaml"
     
     cfg = OmegaConf.load(str(config_path))
     OmegaConf.register_new_resolver("eval", eval, replace=True)
+    print("✓ Config loaded")
     
     # Load Stage 8 policy
+    print(f"\n[2/4] Loading {stage + 1} policy stages...")
     guide_policy = None
     for s in range(stage + 1):
+        print(f"  Loading stage {s}...", end=" ", flush=True)
         ckpt_path = output_dir / f"policy_stage_{s}.pt"
         ckpt = torch.load(str(ckpt_path), map_location='cpu', weights_only=False)
         
@@ -34,17 +42,24 @@ def main():
         
         stage_policy.eval()
         guide_policy = stage_policy
+        print("✓")
     
+    print(f"\n[3/4] Moving policy to {device}...")
     policy = guide_policy.to(device)
+    print("✓ Policy loaded and moved to device")
     
     # Test action generation
-    print("="*70)
-    print("QUICK DIAGNOSTIC: Stage 8 Action Generation")
-    print("="*70)
+    print(f"\n[4/4] Testing action generation...")
+    print(f"Policy stage_index: {policy.stage_index}")
+    print(f"Policy horizon: {policy.horizon}")
+    print(f"Policy n_action_steps: {policy.n_action_steps}")
+    print(f"Policy obs_as_global_cond: {policy.obs_as_global_cond}")
+    print(f"Policy num_inference_steps: {policy.num_inference_steps}")
     
     batch_size = 2
     n_obs_steps = 2
     
+    print("\nCreating dummy observations...")
     dummy_obs = {
         'agentview_image': torch.randn(batch_size, n_obs_steps, 3, 84, 84).to(device),
         'robot0_eye_in_hand_image': torch.randn(batch_size, n_obs_steps, 3, 84, 84).to(device),
@@ -52,19 +67,19 @@ def main():
         'robot0_eef_quat': torch.randn(batch_size, n_obs_steps, 4).to(device),
         'robot0_gripper_qpos': torch.randn(batch_size, n_obs_steps, 2).to(device),
     }
+    print("✓ Observations created")
     
-    print(f"\nPolicy stage_index: {policy.stage_index}")
-    print(f"Policy horizon: {policy.horizon}")
-    print(f"Policy n_action_steps: {policy.n_action_steps}")
-    print(f"Policy obs_as_global_cond: {policy.obs_as_global_cond}")
-    
+    print("\nCalling predict_action (this may take a while - running diffusion loop)...")
     with torch.no_grad():
         try:
             result = policy.predict_action(dummy_obs)
+            print("✓ predict_action completed!")
             action = result['action']
             action_pred = result.get('action_pred', None)
             
-            print(f"\n✓ Action generation succeeded!")
+            print(f"\n" + "="*70)
+            print("RESULTS")
+            print("="*70)
             print(f"Action shape: {action.shape}")
             print(f"Action range: [{action.min().item():.3f}, {action.max().item():.3f}]")
             print(f"Action mean: {action.mean().item():.3f}")
@@ -93,7 +108,7 @@ def main():
     
     # Check guide chain
     print("\n" + "="*70)
-    print("GUIDE CHAIN CHECK")
+    print("GUIDE CHAIN STRUCTURE")
     print("="*70)
     
     depth = 0

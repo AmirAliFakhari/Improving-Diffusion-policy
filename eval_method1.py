@@ -127,6 +127,9 @@ def main(checkpoint, output_dir, device, config_dir):
         print(f"  Stage {stage_idx} loaded and ready")
     
     # Final policy is the last stage with all previous stages as guides
+    if guide_policy is None:
+        raise RuntimeError(f"Failed to load any stages! Check that checkpoints exist in {ckpt_dir}")
+    
     policy = guide_policy
     print(f"\n✅ Final policy (stage {final_stage_index}) loaded with guide policies")
     print(f"Policy loaded on {device}")
