@@ -188,11 +188,11 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
         scheduler = self.noise_scheduler
 
         trajectory = torch.randn(
-            size=condition_data.shape, 
+            size=condition_data.shape,
             dtype=condition_data.dtype,
             device=condition_data.device,
             generator=generator)
-    
+
         # set step values
         scheduler.set_timesteps(self.num_inference_steps)
 
@@ -200,9 +200,7 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
         device = trajectory.device
         batch_size = trajectory.shape[0]
         horizon = trajectory.shape[1]
-        idx = torch.full((batch_size,), self.stage_index, device=device).long()
-        arange_h = torch.arange(0, horizon, device=device).unsqueeze(0).expand(batch_size, horizon)
-        cond2d_mask = (arange_h < idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, trajectory.shape[-1])
+        cond2d_mask = self._get_stage_condition_mask(batch_size, horizon, trajectory.shape[-1], device)
 
         for t in scheduler.timesteps:
             # 1. apply observation conditioning
@@ -212,16 +210,14 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
             # This matches the training procedure in compute_loss()
             if self.guide_policy is not None:
                 with torch.no_grad():
-                    # Get guide's one-step prediction at this diffusion timestep
-                    guide_pred = self.guide_policy.model(
-                        trajectory, t,
+                    guide_prev = self.guide_policy._guided_prev_sample(
+                        trajectory,
+                        self._broadcast_timesteps(t, batch_size, device),
+                        condition_data,
+                        condition_mask,
                         local_cond=local_cond,
                         global_cond=global_cond
                     )
-                    # Convert to prev sample
-                    guide_prev = scheduler.step(
-                        guide_pred, t, trajectory
-                    ).prev_sample
                     # Condition earlier timesteps with guide policy
                     trajectory = torch.where(cond2d_mask, guide_prev, trajectory)
 
@@ -231,25 +227,16 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
             
             # Due to downsampling/upsampling architecture, the model may output a different length
             # For horizon=3, the model outputs length 4. We'll truncate/pad to match.
-            if trajectory.shape != model_output.shape:
-                if model_output.shape[1] > trajectory.shape[1]:
-                    # Model outputs longer - truncate to match trajectory
-                    model_output = model_output[:, :trajectory.shape[1], :]
-                elif model_output.shape[1] < trajectory.shape[1]:
-                    # Model outputs shorter - pad to match trajectory
-                    pad_size = trajectory.shape[1] - model_output.shape[1]
-                    model_output = torch.cat([
-                        model_output,
-                        torch.zeros(model_output.shape[0], pad_size, model_output.shape[2],
-                                   device=model_output.device, dtype=model_output.dtype)
-                    ], dim=1)
+            model_output = self._match_model_output_shape(trajectory, model_output)
 
             # 4. compute previous image: x_t -> x_t-1
-            trajectory = scheduler.step(
-                model_output, t, trajectory, 
+            trajectory = self._scheduler_step(
+                model_output,
+                self._broadcast_timesteps(t, batch_size, device),
+                trajectory,
                 generator=generator,
                 **kwargs
-                ).prev_sample
+            )
         
         # finally make sure conditioning is enforced
         trajectory[condition_mask] = condition_data[condition_mask]        
@@ -377,9 +364,7 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
 
         # staged condition along sequence: indices < stage_index are conditioned
         device = trajectory.device
-        idx = torch.full((batch_size,), self.stage_index, device=device).long()
-        arange_h = torch.arange(0, horizon, device=device).unsqueeze(0).expand(batch_size, horizon)
-        cond2d_mask = (arange_h < idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, trajectory.shape[-1])
+        cond2d_mask = self._get_stage_condition_mask(batch_size, horizon, trajectory.shape[-1], device)
 
         # noise + timestep
         noise = torch.randn(trajectory.shape, device=device)
@@ -390,6 +375,8 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
         # compute loss at all indices up to and including the target stage index
         # Stage K trains on indices 0 to K (not just K), so it can provide good predictions
         # for all earlier indices when used as a guide for later stages
+        idx = torch.full((batch_size,), self.stage_index, device=device).long()
+        arange_h = torch.arange(0, horizon, device=device).unsqueeze(0).expand(batch_size, horizon)
         loss_mask_k = (arange_h <= idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, trajectory.shape[-1])
         loss_mask = loss_mask_k & (~condition_mask)
 
@@ -397,28 +384,18 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
         noisy_trajectory[condition_mask] = cond_data[condition_mask]
 
         # build guided prior using previous stage policy if provided
-        with torch.no_grad():
-            if self.guide_policy is not None:
-                # match conditioning interface expected by the guide model
-                guide_pred = self.guide_policy.model(
-                    noisy_trajectory, timesteps,
+        conditioned_input = noisy_trajectory
+        if self.guide_policy is not None:
+            with torch.no_grad():
+                guide_prev = self.guide_policy._guided_prev_sample(
+                    noisy_trajectory,
+                    timesteps,
+                    cond_data,
+                    condition_mask,
                     local_cond=local_cond,
                     global_cond=global_cond
                 )
-            else:
-                guide_pred = self.model(noisy_trajectory, timesteps,
-                    local_cond=local_cond, global_cond=global_cond)
-
-        # convert predicted noise to prev sample for conditioning
-        prior_traj = []
-        for i in range(guide_pred.shape[0]):
-            one_prev = self.noise_scheduler.step(
-                guide_pred[i].unsqueeze(0), timesteps[i], noisy_trajectory[i].unsqueeze(0)
-            ).prev_sample
-            prior_traj.append(one_prev)
-        prior_traj = torch.cat(prior_traj, dim=0)
-
-        conditioned_input = torch.where(cond2d_mask, prior_traj, noisy_trajectory)
+            conditioned_input = torch.where(cond2d_mask, guide_prev, conditioned_input)
 
         # predict with our current stage model; pass stage index as integer embedding via kwarg if model supports
         pred = self.model(conditioned_input, timesteps,
@@ -437,6 +414,100 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
         loss = reduce(loss, 'b ... -> b (...)', 'mean')
         loss = loss.mean()
         return loss
+
+    # ========= helper utilities ==========
+    def _get_stage_condition_mask(self, batch_size, horizon, traj_dim, device):
+        if self.stage_index <= 0:
+            return torch.zeros((batch_size, horizon, traj_dim), dtype=torch.bool, device=device)
+        idx = torch.full((batch_size,), self.stage_index, device=device).long()
+        arange_h = torch.arange(0, horizon, device=device).unsqueeze(0).expand(batch_size, horizon)
+        return (arange_h < idx.unsqueeze(1)).unsqueeze(-1).expand(batch_size, horizon, traj_dim)
+
+    def _match_model_output_shape(self, reference, model_output):
+        if reference.shape == model_output.shape:
+            return model_output
+        if model_output.shape[1] > reference.shape[1]:
+            return model_output[:, :reference.shape[1], :]
+        if model_output.shape[1] < reference.shape[1]:
+            pad_size = reference.shape[1] - model_output.shape[1]
+            pad = torch.zeros(
+                model_output.shape[0],
+                pad_size,
+                model_output.shape[2],
+                device=model_output.device,
+                dtype=model_output.dtype
+            )
+            return torch.cat([model_output, pad], dim=1)
+        return model_output
+
+    def _broadcast_timesteps(self, t, batch_size, device):
+        if isinstance(t, torch.Tensor):
+            if t.dim() == 0:
+                return t.to(device=device, dtype=torch.long).expand(batch_size)
+            return t.to(device=device, dtype=torch.long)
+        return torch.full((batch_size,), t, device=device, dtype=torch.long)
+
+    def _scheduler_step(self, model_output, timesteps, sample, generator=None, **kwargs):
+        if isinstance(timesteps, torch.Tensor) and timesteps.dim() == 1:
+            prev_samples = []
+            for i in range(model_output.shape[0]):
+                out = self.noise_scheduler.step(
+                    model_output[i].unsqueeze(0),
+                    timesteps[i],
+                    sample[i].unsqueeze(0),
+                    generator=generator,
+                    **kwargs
+                )
+                prev_samples.append(out.prev_sample)
+            return torch.cat(prev_samples, dim=0)
+        else:
+            if isinstance(timesteps, torch.Tensor):
+                timestep = int(timesteps.item())
+            else:
+                timestep = int(timesteps)
+            out = self.noise_scheduler.step(
+                model_output,
+                timestep,
+                sample,
+                generator=generator,
+                **kwargs
+            )
+            return out.prev_sample
+
+    def _guided_prev_sample(self, noisy_trajectory, timesteps, condition_data, condition_mask,
+                             local_cond=None, global_cond=None):
+        trajectory = noisy_trajectory
+        if condition_mask is not None and condition_mask.any():
+            trajectory = trajectory.clone()
+            trajectory[condition_mask] = condition_data[condition_mask]
+
+        batch_size = trajectory.shape[0]
+        horizon = trajectory.shape[1]
+        device = trajectory.device
+
+        cond2d_mask = self._get_stage_condition_mask(batch_size, horizon, trajectory.shape[-1], device)
+
+        if self.guide_policy is not None:
+            guide_prev = self.guide_policy._guided_prev_sample(
+                trajectory,
+                timesteps,
+                condition_data,
+                condition_mask,
+                local_cond=local_cond,
+                global_cond=global_cond
+            )
+            trajectory = torch.where(cond2d_mask, guide_prev, trajectory)
+
+        model_output = self.model(
+            trajectory,
+            timesteps,
+            local_cond=local_cond,
+            global_cond=global_cond
+        )
+        model_output = self._match_model_output_shape(trajectory, model_output)
+
+        prev_sample = self._scheduler_step(model_output, timesteps, trajectory)
+        return prev_sample
 
 
 

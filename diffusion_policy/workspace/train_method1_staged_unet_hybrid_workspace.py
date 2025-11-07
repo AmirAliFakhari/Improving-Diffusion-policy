@@ -8,11 +8,14 @@ from torch.utils.data import DataLoader
 import hydra
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
+from omegaconf import OmegaConf
+import wandb
 
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
 from diffusion_policy.common.json_logger import JsonLogger
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.policy.diffusion_unet_hybrid_method1_policy import DiffusionUnetHybridMethod1Policy
+from diffusion_policy.model.diffusion.ema_model import EMAModel
 
 
 class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
@@ -80,9 +83,37 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                 print(f"[Warning] Evaluation will be skipped. To enable evaluation, install missing dependencies.")
                 env_runner = None
 
+        # configure wandb logging
+        wandb_run = wandb.init(
+            dir=str(self.output_dir),
+            config=OmegaConf.to_container(cfg, resolve=True),
+            **cfg.logging
+        )
+        wandb.config.update({
+            "output_dir": self.output_dir,
+        })
+
         # staged loop
         horizon = cfg.policy.horizon
         guide_policy = None
+
+        def move_policy_to_device(policy, device_obj, set_eval=False):
+            """
+            Recursively move policy and all nested guide_policies to device.
+            Since guide_policy is stored as an attribute (not a submodule),
+            it won't be automatically moved by .to(device)
+            
+            Args:
+                policy: Policy to move
+                device_obj: Target device
+                set_eval: If True, set policy and all guide_policies to eval mode
+            """
+            policy.to(device_obj)
+            if set_eval:
+                policy.eval()
+            # Recursively move guide_policy if it exists
+            if hasattr(policy, 'guide_policy') and policy.guide_policy is not None:
+                move_policy_to_device(policy.guide_policy, device_obj, set_eval=set_eval)
 
         for stage_idx in range(horizon):
             # policy for this stage
@@ -91,9 +122,23 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
             )
             if normalizer is not None:
                 policy.set_normalizer(normalizer)
-            policy = policy.to(device)
+            # Move policy and all nested guide_policies to device
+            # Set guide_policies to eval mode (they should not be trained)
+            move_policy_to_device(policy, device, set_eval=False)
+            # Set guide_policy to eval mode if it exists (should not accumulate gradients)
+            if hasattr(policy, 'guide_policy') and policy.guide_policy is not None:
+                policy.guide_policy.eval()
+                # Disable gradients for guide_policy
+                for param in policy.guide_policy.parameters():
+                    param.requires_grad = False
 
-            optimizer = hydra.utils.instantiate(cfg.optimizer, policy.parameters())
+            # Create optimizer with only current stage's parameters (not guide_policy parameters)
+            # Since guide_policy is an attribute (not submodule), policy.parameters() should only
+            # include current stage's parameters, but we verify this
+            trainable_params = [p for p in policy.parameters() if p.requires_grad]
+            if len(trainable_params) == 0:
+                raise RuntimeError(f"[Stage {stage_idx}] No trainable parameters found!")
+            optimizer = hydra.utils.instantiate(cfg.optimizer, trainable_params)
             # step LR per-epoch (not per-batch)
             # Add warmup support for fair comparison with baseline
             # Convert warmup steps (batches) to epochs for per-epoch stepping
@@ -119,6 +164,13 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
             else:
                 lr_scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs_total)
 
+            # EMA setup (per-stage)
+            use_ema = bool(getattr(cfg.training, 'use_ema', False))
+            ema = None
+            if use_ema:
+                # create a shadow copy of the current stage model only
+                ema = hydra.utils.instantiate(cfg.ema, model=copy.deepcopy(policy.model))
+
             # training loop
             log_path = os.path.join(self.output_dir, f'logs_stage_{stage_idx}.json.txt')
             scaler = torch.cuda.amp.GradScaler(enabled=cfg.training.amp)
@@ -142,12 +194,19 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                             if (batch_idx + 1) % cfg.training.gradient_accumulate_every == 0:
                                 if cfg.training.grad_clip_norm is not None:
                                     scaler.unscale_(optimizer)
-                                    torch.nn.utils.clip_grad_norm_(
-                                        policy.parameters(), cfg.training.grad_clip_norm
-                                    )
+                                    # Only clip gradients for trainable parameters (current stage only)
+                                    trainable_params = [p for p in policy.parameters() if p.requires_grad]
+                                    if len(trainable_params) > 0:
+                                        torch.nn.utils.clip_grad_norm_(
+                                            trainable_params, cfg.training.grad_clip_norm
+                                        )
                                 scaler.step(optimizer)
                                 scaler.update()
                                 optimizer.zero_grad(set_to_none=True)
+
+                                # update EMA after optimizer step
+                                if use_ema and (ema is not None):
+                                    ema.step(policy.model)
 
                             raw_loss_cpu = raw_loss.item()
                             tepoch.set_postfix(loss=raw_loss_cpu, refresh=False)
@@ -159,6 +218,9 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                                 'lr': optimizer.param_groups[0]['lr'],
                                 'stage_index': stage_idx
                             }
+                            
+                            # log to wandb
+                            wandb_run.log(step_log, step=self.global_step)
 
                             # respect max_train_steps when set
                             hit_step_cap = (
@@ -182,7 +244,8 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                     # ========= eval for this epoch ==========
                     if env_runner is not None:
                         rollout_every = getattr(cfg.training, 'rollout_every', None)
-                        if rollout_every is not None and (self.epoch % rollout_every == 0):
+                        eval_min_stage = int(getattr(cfg.training, 'eval_min_stage', 0))
+                        if (stage_idx >= eval_min_stage) and (rollout_every is not None) and (self.epoch % rollout_every == 0):
                             policy.eval()
                             print(f"[Stage {stage_idx}] Running evaluation at epoch {self.epoch}...")
                             runner_log = env_runner.run(policy)
@@ -208,10 +271,27 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                             epoch_log['val_loss_avg'] = sum(val_losses) / len(val_losses)
 
                     json_logger.log(epoch_log)
+                    # log epoch summary to wandb
+                    wandb_run.log({
+                        'epoch_train_loss_avg': epoch_log['train_loss_avg'],
+                        'epoch': self.epoch,
+                        'stage_index': stage_idx,
+                        **{k: v for k, v in epoch_log.items() if k.startswith('val_') or k.startswith('test_')}
+                    }, step=self.global_step)
                     print(f"[Stage {stage_idx}] Completed epoch {local_epoch_idx + 1}/{num_epochs}")
 
             # save checkpoint for this stage
             ckpt = {'state_dict': policy.state_dict()}
+            # also save EMA weights for the stage model when enabled
+            if use_ema and (ema is not None):
+                # replace model weights in a copy of policy for saving ema_state_dict
+                ema_state = copy.deepcopy(policy.state_dict())
+                # swap only the .model.* parameters to EMA
+                for (k, v) in policy.model.state_dict().items():
+                    ema_param = dict(ema.averaged_model.state_dict())[k]
+                    # map into top-level policy state dict under 'model.' prefix if present
+                # simpler: store EMA model weights separately
+                ckpt['ema_model'] = ema.averaged_model.state_dict()
             if normalizer is not None:
                 ckpt['normalizer'] = normalizer.state_dict()
             ckpt_path = os.path.join(self.output_dir, f'policy_stage_{stage_idx}.pt')
@@ -219,24 +299,34 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
 
             # final evaluation for this stage (if env_runner available)
             if env_runner is not None:
-                policy.eval()
-                print(f"[Stage {stage_idx}] Running final evaluation...")
-                runner_log = env_runner.run(policy)
-                # save eval log for this stage (handle Video objects from wandb)
-                eval_log_dict = {}
-                for key, value in runner_log.items():
-                    try:
-                        import wandb
-                        if isinstance(value, wandb.sdk.data_types.video.Video):
-                            eval_log_dict[key] = value._path
-                        else:
+                eval_min_stage = int(getattr(cfg.training, 'eval_min_stage', 0))
+                if stage_idx >= eval_min_stage:
+                    policy.eval()
+                    # optionally evaluate with EMA weights if enabled
+                    if use_ema and (ema is not None):
+                        # swap model weights to EMA for eval
+                        orig_state = copy.deepcopy(policy.model.state_dict())
+                        policy.model.load_state_dict(ema.averaged_model.state_dict(), strict=False)
+                    print(f"[Stage {stage_idx}] Running final evaluation...")
+                    runner_log = env_runner.run(policy)
+                    # save eval log for this stage (handle Video objects from wandb)
+                    eval_log_dict = {}
+                    for key, value in runner_log.items():
+                        try:
+                            import wandb
+                            if isinstance(value, wandb.sdk.data_types.video.Video):
+                                eval_log_dict[key] = value._path
+                            else:
+                                eval_log_dict[key] = value
+                        except (ImportError, AttributeError):
                             eval_log_dict[key] = value
-                    except (ImportError, AttributeError):
-                        eval_log_dict[key] = value
-                eval_log_path = os.path.join(self.output_dir, f'eval_stage_{stage_idx}.json')
-                json.dump(eval_log_dict, open(eval_log_path, 'w'), indent=2, sort_keys=True)
-                print(f"[Stage {stage_idx}] Final evaluation complete. Metrics saved to {eval_log_path}")
-                print(f"[Stage {stage_idx}] Evaluation metrics: {runner_log}")
+                    eval_log_path = os.path.join(self.output_dir, f'eval_stage_{stage_idx}.json')
+                    json.dump(eval_log_dict, open(eval_log_path, 'w'), indent=2, sort_keys=True)
+                    print(f"[Stage {stage_idx}] Final evaluation complete. Metrics saved to {eval_log_path}")
+                    print(f"[Stage {stage_idx}] Evaluation metrics: {runner_log}")
+                    # restore original weights if we swapped to EMA
+                    if use_ema and (ema is not None):
+                        policy.model.load_state_dict(orig_state, strict=False)
 
             # use trained policy as guide for next stage
             guide_policy = policy.eval()

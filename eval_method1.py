@@ -104,10 +104,16 @@ def main(checkpoint, output_dir, device, config_dir):
             guide_policy=guide_policy  # Use previous stage as guide
         )
         
-        # Load weights
+        # Load weights (prefer EMA model weights if available)
         missing_keys, unexpected_keys = stage_policy.load_state_dict(
             stage_ckpt['state_dict'], strict=False
         )
+        if 'ema_model' in stage_ckpt:
+            try:
+                stage_policy.model.load_state_dict(stage_ckpt['ema_model'], strict=False)
+                print(f"  Loaded EMA weights for stage model (overrode model params)")
+            except Exception as e:
+                print(f"  Warning: Failed to load EMA weights, using raw weights. Error: {e}")
         print(f"  Loaded weights (ignored {len(unexpected_keys)} keys)")
         
         # Load normalizer
