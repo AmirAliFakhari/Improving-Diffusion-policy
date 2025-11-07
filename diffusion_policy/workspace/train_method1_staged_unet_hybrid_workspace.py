@@ -4,6 +4,7 @@ import json
 import tqdm
 import torch
 import numpy as np
+import logging
 from torch.utils.data import DataLoader
 import hydra
 from torch.optim import AdamW
@@ -16,6 +17,9 @@ from diffusion_policy.common.json_logger import JsonLogger
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.policy.diffusion_unet_hybrid_method1_policy import DiffusionUnetHybridMethod1Policy
 from diffusion_policy.model.diffusion.ema_model import EMAModel
+
+# Suppress verbose logging from robosuite/EGL
+logging.getLogger('root').setLevel(logging.WARNING)
 
 
 class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
@@ -313,12 +317,12 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                     eval_log_dict = {}
                     for key, value in runner_log.items():
                         try:
-                            import wandb
-                            if isinstance(value, wandb.sdk.data_types.video.Video):
+                            # Check if value is a wandb Video object
+                            if hasattr(value, '_path'):
                                 eval_log_dict[key] = value._path
                             else:
                                 eval_log_dict[key] = value
-                        except (ImportError, AttributeError):
+                        except (AttributeError, TypeError):
                             eval_log_dict[key] = value
                     eval_log_path = os.path.join(self.output_dir, f'eval_stage_{stage_idx}.json')
                     json.dump(eval_log_dict, open(eval_log_path, 'w'), indent=2, sort_keys=True)
@@ -328,8 +332,9 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                     if use_ema and (ema is not None):
                         policy.model.load_state_dict(orig_state, strict=False)
 
-            # use trained policy as guide for next stage
-            guide_policy = policy.eval()
+            # use trained policy as guide for next stage (guides should be in eval mode)
+            policy.eval()
+            guide_policy = policy
             print(f"[Stage {stage_idx}] Training complete. Saved checkpoint to {ckpt_path}")
         
         print(f"[All Stages] Method 1 training complete! Trained {horizon} stage(s).")
