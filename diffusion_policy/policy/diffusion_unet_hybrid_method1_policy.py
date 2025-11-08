@@ -165,7 +165,42 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
 
         # staged-training attributes
         self.stage_index = int(stage_index)
-        self.guide_policy = guide_policy  # optional previous-stage policy
+        # Use underscore prefix to exclude from state_dict (avoid saving guide chain in checkpoints)
+        self._guide_policy = guide_policy  # optional previous-stage policy
+
+    @property
+    def guide_policy(self):
+        """Property for backward compatibility - allows external code to access guide_policy"""
+        return self._guide_policy
+    
+    @guide_policy.setter
+    def guide_policy(self, value):
+        """Property setter for backward compatibility"""
+        self._guide_policy = value
+    
+    def state_dict(self, *args, **kwargs):
+        """
+        Override state_dict to exclude guide_policy from checkpoints.
+        The guide chain is reconstructed at load time, not saved.
+        """
+        state = super().state_dict(*args, **kwargs)
+        # Remove all keys that belong to the guide_policy
+        state = {k: v for k, v in state.items() if not k.startswith('_guide_policy.')}
+        return state
+    
+    def load_state_dict(self, state_dict, strict=True):
+        """
+        Override load_state_dict to handle backward compatibility.
+        Old checkpoints have 'guide_policy.*' keys, new code uses '_guide_policy.*'.
+        We ignore both when loading (guide chain is rebuilt externally).
+        """
+        # Filter out guide_policy keys (both old and new format)
+        filtered_state = {
+            k: v for k, v in state_dict.items() 
+            if not k.startswith('guide_policy.') and not k.startswith('_guide_policy.')
+        }
+        # Load with strict=False since we're intentionally excluding guide_policy keys
+        return super().load_state_dict(filtered_state, strict=False)
 
     # ========= inference  ============
     def set_normalizer(self, normalizer: LinearNormalizer):
@@ -208,9 +243,9 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
 
             # 2. For staged training: use guide policy for earlier timesteps
             # This matches the training procedure in compute_loss()
-            if self.guide_policy is not None:
+            if self._guide_policy is not None:
                 with torch.no_grad():
-                    guide_prev = self.guide_policy._guided_prev_sample(
+                    guide_prev = self._guide_policy._guided_prev_sample(
                         trajectory,
                         self._broadcast_timesteps(t, batch_size, device),
                         condition_data,
@@ -385,9 +420,9 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
 
         # build guided prior using previous stage policy if provided
         conditioned_input = noisy_trajectory
-        if self.guide_policy is not None:
+        if self._guide_policy is not None:
             with torch.no_grad():
-                guide_prev = self.guide_policy._guided_prev_sample(
+                guide_prev = self._guide_policy._guided_prev_sample(
                     noisy_trajectory,
                     timesteps,
                     cond_data,
@@ -487,8 +522,8 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
 
         cond2d_mask = self._get_stage_condition_mask(batch_size, horizon, trajectory.shape[-1], device)
 
-        if self.guide_policy is not None:
-            guide_prev = self.guide_policy._guided_prev_sample(
+        if self._guide_policy is not None:
+            guide_prev = self._guide_policy._guided_prev_sample(
                 trajectory,
                 timesteps,
                 condition_data,

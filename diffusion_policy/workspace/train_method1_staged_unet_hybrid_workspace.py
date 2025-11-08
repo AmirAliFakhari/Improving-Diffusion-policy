@@ -120,6 +120,34 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                 move_policy_to_device(policy.guide_policy, device_obj, set_eval=set_eval)
 
         for stage_idx in range(horizon):
+            # Check if checkpoint exists for this stage (for resuming training)
+            ckpt_path = os.path.join(self.output_dir, f'policy_stage_{stage_idx}.pt')
+            stage_already_trained = os.path.exists(ckpt_path)
+            
+            if stage_already_trained:
+                print(f"[Stage {stage_idx}] Checkpoint found at {ckpt_path}, loading and skipping training...")
+                # Load the trained policy to use as guide for next stage
+                policy: DiffusionUnetHybridMethod1Policy = hydra.utils.instantiate(
+                    cfg.policy, stage_index=stage_idx, guide_policy=guide_policy
+                )
+                if normalizer is not None:
+                    policy.set_normalizer(normalizer)
+                
+                # Load checkpoint
+                ckpt = torch.load(ckpt_path, map_location='cpu')
+                policy.load_state_dict(ckpt['state_dict'])
+                policy.to(device)
+                policy.eval()
+                
+                # Disable gradients
+                for param in policy.parameters():
+                    param.requires_grad = False
+                
+                # Use as guide for next stage
+                guide_policy = policy
+                print(f"[Stage {stage_idx}] Loaded from checkpoint, using as guide for next stage")
+                continue
+            
             # policy for this stage
             policy: DiffusionUnetHybridMethod1Policy = hydra.utils.instantiate(
                 cfg.policy, stage_index=stage_idx, guide_policy=guide_policy
@@ -219,6 +247,7 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                                 'train_loss': raw_loss_cpu,
                                 'global_step': self.global_step,
                                 'epoch': self.epoch,
+                                'local_epoch': local_epoch_idx,
                                 'lr': optimizer.param_groups[0]['lr'],
                                 'stage_index': stage_idx
                             }
@@ -251,11 +280,31 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                         eval_min_stage = int(getattr(cfg.training, 'eval_min_stage', 0))
                         if (stage_idx >= eval_min_stage) and (rollout_every is not None) and (self.epoch % rollout_every == 0):
                             policy.eval()
-                            print(f"[Stage {stage_idx}] Running evaluation at epoch {self.epoch}...")
-                            runner_log = env_runner.run(policy)
-                            epoch_log.update(runner_log)
-                            policy.train()
-                            print(f"[Stage {stage_idx}] Evaluation complete.")
+                            # Move guide chain to CPU to save GPU memory
+                            guide_devices = []
+                            current_guide = policy.guide_policy
+                            while current_guide is not None:
+                                guide_devices.append(next(current_guide.parameters()).device)
+                                current_guide.to('cpu')
+                                current_guide = current_guide.guide_policy if hasattr(current_guide, 'guide_policy') else None
+                            
+                            try:
+                                print(f"[Stage {stage_idx}] Running evaluation at epoch {self.epoch}...")
+                                runner_log = env_runner.run(policy)
+                                epoch_log.update(runner_log)
+                                print(f"[Stage {stage_idx}] Evaluation complete.")
+                            except Exception as e:
+                                print(f"[Stage {stage_idx}] WARNING: Epoch evaluation failed: {e}")
+                            finally:
+                                # Restore guide chain to original devices
+                                current_guide = policy.guide_policy
+                                device_idx = 0
+                                while current_guide is not None:
+                                    if device_idx < len(guide_devices):
+                                        current_guide.to(guide_devices[device_idx])
+                                        device_idx += 1
+                                    current_guide = current_guide.guide_policy if hasattr(current_guide, 'guide_policy') else None
+                                policy.train()
 
                     # ========= validation on dataset ==========
                     if val_dataloader is not None:
@@ -311,31 +360,72 @@ class TrainMethod1StagedUnetHybridWorkspace(BaseWorkspace):
                         # swap model weights to EMA for eval
                         orig_state = copy.deepcopy(policy.model.state_dict())
                         policy.model.load_state_dict(ema.averaged_model.state_dict(), strict=False)
-                    print(f"[Stage {stage_idx}] Running final evaluation...")
-                    runner_log = env_runner.run(policy)
-                    # save eval log for this stage (handle Video objects from wandb)
-                    eval_log_dict = {}
-                    for key, value in runner_log.items():
-                        try:
-                            # Check if value is a wandb Video object
-                            if hasattr(value, '_path'):
-                                eval_log_dict[key] = value._path
-                            else:
+                    
+                    # Move guide chain to CPU to save GPU memory during evaluation
+                    # This prevents OOM errors with long guide chains
+                    guide_devices = []
+                    current_guide = policy.guide_policy
+                    while current_guide is not None:
+                        guide_devices.append(next(current_guide.parameters()).device)
+                        current_guide.to('cpu')
+                        current_guide = current_guide.guide_policy if hasattr(current_guide, 'guide_policy') else None
+                    
+                    try:
+                        print(f"[Stage {stage_idx}] Running final evaluation...")
+                        runner_log = env_runner.run(policy)
+                        # save eval log for this stage (handle Video objects from wandb)
+                        eval_log_dict = {}
+                        for key, value in runner_log.items():
+                            try:
+                                # Check if value is a wandb Video object
+                                if hasattr(value, '_path'):
+                                    eval_log_dict[key] = value._path
+                                else:
+                                    eval_log_dict[key] = value
+                            except (AttributeError, TypeError):
                                 eval_log_dict[key] = value
-                        except (AttributeError, TypeError):
-                            eval_log_dict[key] = value
-                    eval_log_path = os.path.join(self.output_dir, f'eval_stage_{stage_idx}.json')
-                    json.dump(eval_log_dict, open(eval_log_path, 'w'), indent=2, sort_keys=True)
-                    print(f"[Stage {stage_idx}] Final evaluation complete. Metrics saved to {eval_log_path}")
-                    print(f"[Stage {stage_idx}] Evaluation metrics: {runner_log}")
-                    # restore original weights if we swapped to EMA
-                    if use_ema and (ema is not None):
-                        policy.model.load_state_dict(orig_state, strict=False)
+                        eval_log_path = os.path.join(self.output_dir, f'eval_stage_{stage_idx}.json')
+                        json.dump(eval_log_dict, open(eval_log_path, 'w'), indent=2, sort_keys=True)
+                        print(f"[Stage {stage_idx}] Final evaluation complete. Metrics saved to {eval_log_path}")
+                        print(f"[Stage {stage_idx}] Evaluation metrics: {runner_log}")
+                    except Exception as e:
+                        print(f"[Stage {stage_idx}] WARNING: Evaluation failed with error: {e}")
+                        print(f"[Stage {stage_idx}] Continuing training despite evaluation failure...")
+                        import traceback
+                        traceback.print_exc()
+                    finally:
+                        # Restore guide chain to original devices
+                        current_guide = policy.guide_policy
+                        device_idx = 0
+                        while current_guide is not None:
+                            if device_idx < len(guide_devices):
+                                current_guide.to(guide_devices[device_idx])
+                                device_idx += 1
+                            current_guide = current_guide.guide_policy if hasattr(current_guide, 'guide_policy') else None
+                        
+                        # restore original weights if we swapped to EMA
+                        if use_ema and (ema is not None):
+                            policy.model.load_state_dict(orig_state, strict=False)
 
             # use trained policy as guide for next stage (guides should be in eval mode)
             policy.eval()
+            
+            # Ensure the policy itself and entire guide chain are on the training device
+            # This is critical because evaluation may have moved models to CPU
+            policy.to(device)
+            current_guide = policy.guide_policy
+            while current_guide is not None:
+                current_guide.to(device)
+                current_guide = current_guide.guide_policy if hasattr(current_guide, 'guide_policy') else None
+            
             guide_policy = policy
             print(f"[Stage {stage_idx}] Training complete. Saved checkpoint to {ckpt_path}")
+            print(f"[Stage {stage_idx}] Policy and guide chain moved to {device} for next stage")
+            
+            # Clean up memory between stages
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                print(f"[Stage {stage_idx}] GPU memory cleared for next stage")
         
         print(f"[All Stages] Method 1 training complete! Trained {horizon} stage(s).")
 

@@ -100,8 +100,8 @@ training:
   max_val_steps: null
   # run evaluation every N epochs (null = only at end of stage)
   rollout_every: null
-  # run eval only for stages >= this index
-  eval_min_stage: 6
+  # run eval only for stages >= this index (set to 999 to disable eval during training)
+  eval_min_stage: 999
 
 logging:
   project: diffusion_policy_debug
