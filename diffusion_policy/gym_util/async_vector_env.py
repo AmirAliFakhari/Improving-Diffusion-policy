@@ -345,10 +345,18 @@ class AsyncVectorEnv(VectorEnv):
         else:
             for pipe in self.parent_pipes:
                 if (pipe is not None) and (not pipe.closed):
-                    pipe.send(("close", None))
+                    try:
+                        pipe.send(("close", None))
+                    except (BrokenPipeError, EOFError):
+                        # Worker process already terminated, ignore
+                        pass
             for pipe in self.parent_pipes:
                 if (pipe is not None) and (not pipe.closed):
-                    pipe.recv()
+                    try:
+                        pipe.recv()
+                    except (BrokenPipeError, EOFError):
+                        # Worker process already terminated, ignore
+                        pass
 
         for pipe in self.parent_pipes:
             if pipe is not None:

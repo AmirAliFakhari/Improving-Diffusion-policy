@@ -242,16 +242,25 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
             trajectory[condition_mask] = condition_data[condition_mask]
 
             # 2. For staged training: use guide policy for earlier timesteps
-            # This matches the training procedure in compute_loss()
+            # FIXED: Non-recursive guidance - directly call guide.model() to match training
             if self._guide_policy is not None:
                 with torch.no_grad():
-                    guide_prev = self._guide_policy._guided_prev_sample(
+                    # Get guide's raw model output (not recursive!)
+                    guide_output = self._guide_policy.model(
                         trajectory,
-                        self._broadcast_timesteps(t, batch_size, device),
-                        condition_data,
-                        condition_mask,
+                        t,
                         local_cond=local_cond,
                         global_cond=global_cond
+                    )
+                    guide_output = self._match_model_output_shape(trajectory, guide_output)
+                    
+                    # Apply ONE scheduler step to get denoised prediction
+                    guide_prev = self._scheduler_step(
+                        guide_output,
+                        self._broadcast_timesteps(t, batch_size, device),
+                        trajectory,
+                        generator=generator,
+                        **kwargs
                     )
                     # Condition earlier timesteps with guide policy
                     trajectory = torch.where(cond2d_mask, guide_prev, trajectory)
@@ -419,17 +428,21 @@ class DiffusionUnetHybridMethod1Policy(BaseImagePolicy):
         noisy_trajectory[condition_mask] = cond_data[condition_mask]
 
         # build guided prior using previous stage policy if provided
+        # FIXED: Non-recursive guidance - directly call guide.model() once
         conditioned_input = noisy_trajectory
         if self._guide_policy is not None:
             with torch.no_grad():
-                guide_prev = self._guide_policy._guided_prev_sample(
+                # Get guide's raw model output (not recursive!)
+                guide_output = self._guide_policy.model(
                     noisy_trajectory,
                     timesteps,
-                    cond_data,
-                    condition_mask,
                     local_cond=local_cond,
                     global_cond=global_cond
                 )
+                guide_output = self._match_model_output_shape(noisy_trajectory, guide_output)
+                
+                # Apply ONE scheduler step to get denoised prediction
+                guide_prev = self._scheduler_step(guide_output, timesteps, noisy_trajectory)
             conditioned_input = torch.where(cond2d_mask, guide_prev, conditioned_input)
 
         # predict with our current stage model; pass stage index as integer embedding via kwarg if model supports
